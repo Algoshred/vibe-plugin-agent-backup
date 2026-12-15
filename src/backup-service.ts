@@ -164,7 +164,8 @@ export class BackupService {
       if (
         !force &&
         config.changeOnlyBackup &&
-        sha256Hash === (await this.getLastBackupHash())
+        sha256Hash === (await this.getLastBackupHash()) &&
+        (await this.listBackups(1)).length > 0
       ) {
         try {
           unlinkSync(tempPath);
@@ -489,6 +490,19 @@ export class BackupService {
     const deleted: string[] = [];
     const failed: Array<{ id: string; error: string }> = [];
     if (!config.maxBackups && !config.retentionDays) {
+      // If retention removed all backups (or the backup matching last-backup-hash),
+      // invalidate the cached hash so the next scheduled run recreates a snapshot.
+      if (deleted.length > 0) {
+        const remaining = await this.listBackups();
+        const lastHash = await this.getLastBackupHash();
+        if (
+          remaining.length === 0 ||
+          (lastHash && !remaining.some((b) => b.sha256Hash === lastHash))
+        ) {
+          await this.lastHashStore.delete();
+        }
+      }
+
       return { deleted, failed };
     }
 
@@ -519,6 +533,19 @@ export class BackupService {
         this.log.warn(
           `Retention deletion failed for backup ${id} (will retry on next pass): ${message}`,
         );
+      }
+    }
+
+    // If retention removed all backups (or the backup matching last-backup-hash),
+    // invalidate the cached hash so the next scheduled run recreates a snapshot.
+    if (deleted.length > 0) {
+      const remaining = await this.listBackups();
+      const lastHash = await this.getLastBackupHash();
+      if (
+        remaining.length === 0 ||
+        (lastHash && !remaining.some((b) => b.sha256Hash === lastHash))
+      ) {
+        await this.lastHashStore.delete();
       }
     }
 
