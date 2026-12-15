@@ -8,51 +8,98 @@ import type {
 import { BackupService } from "./backup-service.js";
 import { BackupScheduler } from "./scheduler.js";
 
-let backupService: BackupService | null = null;
-let scheduler: BackupScheduler | null = null;
-let hostServicesRef: AgentHostServices | null = null;
-
-export function setHostServices(hs: AgentHostServices): void {
-  hostServicesRef = hs;
+/**
+ * Per-profile runtime state for the backup plugin.
+ *
+ * Scoped strictly to a single plugin/profile instance so multiple agent
+ * profiles never share BackupService, BackupScheduler, or hostServices.
+ */
+export interface BackupRuntime {
+  setHostServices(hs: AgentHostServices): void;
+  getHostServices(): AgentHostServices | null;
+  ensureInit(deps: PluginRouteDeps): {
+    svc: BackupService;
+    sched: BackupScheduler;
+    hs: AgentHostServices;
+  };
+  getScheduler(): BackupScheduler | null;
+  dispose(): void;
 }
 
-function ensureInit(deps: PluginRouteDeps): {
-  svc: BackupService;
-  sched: BackupScheduler;
-} {
-  if (!backupService && hostServicesRef) {
-    backupService = new BackupService(hostServicesRef, deps);
-    scheduler = new BackupScheduler(hostServicesRef, backupService);
-    const hs = hostServicesRef;
-    backupService.getConfig().then((config) => {
-      if (config.enabled && scheduler) {
-        scheduler.start(config.scheduleIntervalMs);
-        new BoundLogger(hs.logger, "backup").info("Scheduler auto-started");
+export function createBackupRuntime(): BackupRuntime {
+  let backupService: BackupService | null = null;
+  let scheduler: BackupScheduler | null = null;
+  let hostServicesRef: AgentHostServices | null = null;
+  let disposed = false;
+
+  return {
+    setHostServices(hs: AgentHostServices): void {
+      hostServicesRef = hs;
+    },
+    getHostServices(): AgentHostServices | null {
+      return hostServicesRef;
+    },
+    ensureInit(deps: PluginRouteDeps) {
+      const hs = deps.hostServices ?? hostServicesRef;
+      if (!backupService && hs) {
+        hostServicesRef = hs;
+        backupService = new BackupService(hs, deps);
+        scheduler = new BackupScheduler(hs, backupService);
+        const currentSched = scheduler;
+        void backupService
+          .getConfig()
+          .then((config) => {
+            if (disposed || scheduler !== currentSched) return;
+            currentSched.syncConfig(config);
+            if (config.enabled) {
+              new BoundLogger(hs.logger, "backup").info(
+                "Scheduler auto-started",
+              );
+            }
+          })
+          .catch(() => {
+            /* best effort auto-start */
+          });
       }
-    });
+      if (!backupService || !scheduler || !hostServicesRef) {
+        throw new Error("Backup plugin not initialized.");
+      }
+      return { svc: backupService, sched: scheduler, hs: hostServicesRef };
+    },
+    getScheduler(): BackupScheduler | null {
+      return scheduler;
+    },
+    dispose(): void {
+      disposed = true;
+      if (scheduler) {
+        scheduler.stop();
+        scheduler = null;
+      }
+      backupService = null;
+      hostServicesRef = null;
+    },
+  };
+}
+
+export function createBackupRoutes(
+  deps: PluginRouteDeps,
+  runtime: BackupRuntime = createBackupRuntime(),
+) {
+  if (deps.hostServices) {
+    runtime.setHostServices(deps.hostServices);
   }
-  if (!backupService || !scheduler)
-    throw new Error("Backup plugin not initialized.");
-  return { svc: backupService, sched: scheduler };
-}
 
-export function getSchedulerRef(): BackupScheduler | null {
-  return scheduler;
-}
-
-export function createBackupRoutes(deps: PluginRouteDeps) {
   return new Elysia()
     .get("/config", async () => {
-      const { svc } = ensureInit(deps);
+      const { svc } = runtime.ensureInit(deps);
       return { ok: true, config: await svc.getConfig() };
     })
     .put(
       "/config",
       async ({ body }) => {
-        const { svc, sched } = ensureInit(deps);
+        const { svc, sched } = runtime.ensureInit(deps);
         const config = await svc.setConfig(body);
-        if (config.enabled) sched.restart(config.scheduleIntervalMs);
-        else sched.stop();
+        sched.syncConfig(config);
         return { ok: true, config };
       },
       {
@@ -82,7 +129,7 @@ export function createBackupRoutes(deps: PluginRouteDeps) {
     .post(
       "/run",
       async ({ query }) => {
-        const { svc } = ensureInit(deps);
+        const { svc } = runtime.ensureInit(deps);
         return {
           ok: true,
           backup: await svc.runBackup(query.force === "true"),
@@ -93,14 +140,13 @@ export function createBackupRoutes(deps: PluginRouteDeps) {
     .post(
       "/restore",
       async ({ body }) => {
-        const { svc } = ensureInit(deps);
+        const { svc, hs } = runtime.ensureInit(deps);
         // This agent serves exactly one workspace; the svc already enforced
         // the caller is in it. So our own workspaceId IS the caller's — pass
         // it so restore rejects a backup stamped with a different workspace.
         let callerWorkspaceId: string | undefined;
         try {
-          callerWorkspaceId =
-            (await hostServicesRef?.getWorkspaceId()) ?? undefined;
+          callerWorkspaceId = (await hs.getWorkspaceId()) ?? undefined;
         } catch {
           /* best-effort */
         }
@@ -124,7 +170,7 @@ export function createBackupRoutes(deps: PluginRouteDeps) {
     .get(
       "/list",
       async ({ query }) => {
-        const { svc } = ensureInit(deps);
+        const { svc } = runtime.ensureInit(deps);
         const limit = query.limit ? parseInt(query.limit, 10) : undefined;
         const backups = await svc.listBackups(limit);
         return { ok: true, backups, total: backups.length };
@@ -132,23 +178,37 @@ export function createBackupRoutes(deps: PluginRouteDeps) {
       { query: t.Object({ limit: t.Optional(t.String()) }) },
     )
     .get("/list/:id", async ({ params }) => {
-      const { svc } = ensureInit(deps);
+      const { svc } = runtime.ensureInit(deps);
       const record = await svc.getBackupRecord(params.id);
       return record
         ? { ok: true, backup: record }
         : { ok: false, error: "Backup not found" };
     })
-    .delete("/backups/:id", async ({ params }) => {
-      const { svc } = ensureInit(deps);
-      const deleted = await svc.deleteBackup(params.id);
-      return { ok: deleted, message: deleted ? "Deleted" : "Not found" };
+    .delete("/backups/:id", async ({ params, set }) => {
+      const { svc } = runtime.ensureInit(deps);
+      try {
+        const deleted = await svc.deleteBackup(params.id);
+        if (!deleted) {
+          set.status = 404;
+          return { ok: false, message: "Not found" };
+        }
+        return { ok: true, message: "Deleted" };
+      } catch (err) {
+        set.status = 502;
+        return {
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+          message:
+            "Remote backup deletion failed; local record retained for retry",
+        };
+      }
     })
     .get("/status", async () => {
-      const { svc, sched } = ensureInit(deps);
+      const { svc, sched } = runtime.ensureInit(deps);
       return { ok: true, status: await svc.getStatus(sched.isRunning) };
     })
     .post("/test-connection", async () => {
-      const { svc } = ensureInit(deps);
+      const { svc } = runtime.ensureInit(deps);
       return svc.testConnection();
     });
 }

@@ -207,16 +207,30 @@ export class WspaceStorageTarget implements StorageTarget {
         `query($folderId:ID,$pagination:PaginationInput){getFilesInFolder(folderId:$folderId,pagination:$pagination){files{id name}}}`,
         { folderId, pagination: { limit: 200 } },
       );
+      if (filesResult.errors?.length) {
+        throw new Error(
+          `Failed to list backup files before deletion: ${filesResult.errors[0]?.message ?? "unknown error"}`,
+        );
+      }
       const file = filesResult.data?.getFilesInFolder?.files?.find(
         (f) => f.name === fileName,
       );
       if (!file) return;
       fileId = file.id;
     }
-    await this.hostServices.workspaceQuery(
-      `mutation($id:ID!){deleteFile(id:$id)}`,
-      { id: fileId },
-    );
+    const deleteResult = await this.hostServices.workspaceQuery<{
+      deleteFile?: boolean;
+    }>(`mutation($id:ID!){deleteFile(id:$id)}`, { id: fileId });
+    if (deleteResult.errors?.length) {
+      throw new Error(
+        `Failed to delete remote backup file: ${deleteResult.errors[0]?.message ?? "unknown error"}`,
+      );
+    }
+    if (deleteResult.data?.deleteFile === false) {
+      throw new Error(
+        `Remote backup file deletion returned false for fileId=${fileId}`,
+      );
+    }
   }
 
   async list(
