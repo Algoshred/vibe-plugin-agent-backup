@@ -164,12 +164,20 @@ export class BackupService {
       if (
         !force &&
         config.changeOnlyBackup &&
-        sha256Hash === (await this.getLastBackupHash())
+        sha256Hash === (await this.getLastBackupHash()) &&
+        (await this.listBackups(1)).length > 0
       ) {
         try {
           unlinkSync(tempPath);
         } catch {
           /* ignore */
+        }
+        try {
+          await this.applyRetention(config);
+        } catch (retentionErr) {
+          this.log.warn(
+            `Retention pass after unchanged backup failed: ${retentionErr instanceof Error ? retentionErr.message : String(retentionErr)}`,
+          );
         }
         this.log.info("No changes detected, skipping backup");
         return {
@@ -239,6 +247,13 @@ export class BackupService {
       const errorMsg = err instanceof Error ? err.message : String(err);
       this.log.error(`Backup failed: ${errorMsg}`);
       this.deps.broadcast("backup:failed", { agentName, error: errorMsg });
+      try {
+        await this.applyRetention(config);
+      } catch (retentionErr) {
+        this.log.warn(
+          `Retention pass after failed backup also failed: ${retentionErr instanceof Error ? retentionErr.message : String(retentionErr)}`,
+        );
+      }
       throw err;
     }
   }
@@ -417,8 +432,12 @@ export class BackupService {
         await this.getConfig(),
         this.hostServices,
       ).delete(record.storagePath, record.fileId);
-    } catch {
-      /* ok */
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.log.error(
+        `Remote deletion failed for backup ${id}; retaining local record for retry: ${message}`,
+      );
+      throw err;
     }
     await this.store.typed<BackupRecord>(`${BACKUP_PREFIX}${id}`).delete();
     return true;
@@ -453,18 +472,83 @@ export class BackupService {
     ).testConnection();
   }
 
-  private async applyRetention(config: BackupConfig): Promise<void> {
-    const backups = await this.listBackups();
-    if (config.maxBackups && backups.length > config.maxBackups) {
-      for (const b of backups.slice(config.maxBackups))
-        await this.deleteBackup(b.id);
+  /**
+   * Enforce configured count (`maxBackups`) and age (`retentionDays`) retention
+   * independently of whether a new backup upload succeeded.
+   *
+   * Remote deletion failures retain the local inventory record so subsequent
+   * scheduled retention passes retry deletion safely.
+   */
+  async applyRetention(
+    configOverride?: BackupConfig,
+    nowMs: number = Date.now(),
+  ): Promise<{
+    deleted: string[];
+    failed: Array<{ id: string; error: string }>;
+  }> {
+    const config = configOverride ?? (await this.getConfig());
+    const deleted: string[] = [];
+    const failed: Array<{ id: string; error: string }> = [];
+    if (!config.maxBackups && !config.retentionDays) {
+      // If retention removed all backups (or the backup matching last-backup-hash),
+      // invalidate the cached hash so the next scheduled run recreates a snapshot.
+      if (deleted.length > 0) {
+        const remaining = await this.listBackups();
+        const lastHash = await this.getLastBackupHash();
+        if (
+          remaining.length === 0 ||
+          (lastHash && !remaining.some((b) => b.sha256Hash === lastHash))
+        ) {
+          await this.lastHashStore.delete();
+        }
+      }
+
+      return { deleted, failed };
     }
-    if (config.retentionDays) {
-      const cutoff = Date.now() - config.retentionDays * 86400000;
-      for (const b of backups) {
-        if (new Date(b.timestamp).getTime() < cutoff)
-          await this.deleteBackup(b.id);
+
+    const backups = await this.listBackups();
+    const toDelete = new Set<string>();
+
+    if (config.maxBackups && backups.length > config.maxBackups) {
+      for (const b of backups.slice(config.maxBackups)) {
+        toDelete.add(b.id);
       }
     }
+    if (config.retentionDays) {
+      const cutoff = nowMs - config.retentionDays * 86400000;
+      for (const b of backups) {
+        if (new Date(b.timestamp).getTime() < cutoff) {
+          toDelete.add(b.id);
+        }
+      }
+    }
+
+    for (const id of toDelete) {
+      try {
+        const ok = await this.deleteBackup(id);
+        if (ok) deleted.push(id);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        failed.push({ id, error: message });
+        this.log.warn(
+          `Retention deletion failed for backup ${id} (will retry on next pass): ${message}`,
+        );
+      }
+    }
+
+    // If retention removed all backups (or the backup matching last-backup-hash),
+    // invalidate the cached hash so the next scheduled run recreates a snapshot.
+    if (deleted.length > 0) {
+      const remaining = await this.listBackups();
+      const lastHash = await this.getLastBackupHash();
+      if (
+        remaining.length === 0 ||
+        (lastHash && !remaining.some((b) => b.sha256Hash === lastHash))
+      ) {
+        await this.lastHashStore.delete();
+      }
+    }
+
+    return { deleted, failed };
   }
 }

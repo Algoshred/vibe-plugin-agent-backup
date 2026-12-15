@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import type {
   VibePlugin,
   VibePluginFactory,
@@ -11,11 +12,7 @@ import {
 } from "@vibecontrols/plugin-sdk";
 import type { Command } from "commander";
 import type { AgentHostServices, PluginRouteDeps } from "./types.js";
-import {
-  createBackupRoutes,
-  setHostServices,
-  getSchedulerRef,
-} from "./routes.js";
+import { createBackupRoutes, createBackupRuntime } from "./routes.js";
 import { registerBackupCommands } from "./commands.js";
 
 export type {
@@ -28,7 +25,23 @@ export type {
 } from "./types.js";
 
 const PLUGIN_NAME = "backup";
-const PLUGIN_VERSION = "1.0.0";
+
+function readPackageVersion(): string {
+  try {
+    const pkgPath = new URL("../package.json", import.meta.url);
+    const parsed = JSON.parse(readFileSync(pkgPath, "utf-8")) as {
+      version?: unknown;
+    };
+    if (typeof parsed.version === "string" && parsed.version.trim()) {
+      return parsed.version.trim();
+    }
+  } catch {
+    /* fallback below if package.json is unavailable */
+  }
+  return "0.0.0";
+}
+
+const PLUGIN_VERSION = readPackageVersion();
 
 /**
  * Plugin shape: extends SDK's `VibePlugin` with the agent-specific
@@ -43,19 +56,21 @@ type BackupVibePlugin = Omit<VibePlugin, "createRoutes"> & {
 /**
  * Plugin contract V2 factory. The agent calls this with a per-profile
  * context exactly once at load time and uses the returned VibePlugin for
- * all lifecycle dispatch. No legacy `vibePlugin` singleton is exported —
- * external code MUST go through this factory.
+ * all lifecycle dispatch. Each profile instance owns its own isolated
+ * BackupRuntime (BackupService, BackupScheduler, and hostServices reference).
  */
 export const createPlugin: VibePluginFactory = (
   _ctx: ProfileContext,
 ): VibePlugin => {
+  const runtime = createBackupRuntime();
+
   const lifecycle = createLifecycleHooks({
     name: PLUGIN_NAME,
     telemetryEventName: `${PLUGIN_NAME}.ready`,
     onInit: (hostServices: HostServices) => {
       // Agent injects the richer AgentHostServices at runtime (storage/list/
       // workspaceQuery/etc); SDK's HostServices is the structural minimum.
-      setHostServices(hostServices as unknown as AgentHostServices);
+      runtime.setHostServices(hostServices as unknown as AgentHostServices);
       const log = new BoundLogger(hostServices.logger, PLUGIN_NAME);
       log.info("Backup plugin ready");
       new TelemetryEmitter(
@@ -65,8 +80,7 @@ export const createPlugin: VibePluginFactory = (
       ).emitReady();
     },
     onShutdown: () => {
-      const scheduler = getSchedulerRef();
-      if (scheduler) scheduler.stop();
+      runtime.dispose();
     },
   });
 
@@ -92,8 +106,8 @@ export const createPlugin: VibePluginFactory = (
     apiPrefix: "/api/backup",
 
     createRoutes: (deps: PluginRouteDeps) => {
-      if (deps.hostServices) setHostServices(deps.hostServices);
-      return createBackupRoutes(deps);
+      if (deps.hostServices) runtime.setHostServices(deps.hostServices);
+      return createBackupRoutes(deps, runtime);
     },
 
     onServerStart: lifecycle.onServerStart,
